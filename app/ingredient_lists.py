@@ -4,6 +4,7 @@ import json
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from threading import RLock
 from typing import Iterable
 
 from sqlalchemy import delete, select, text
@@ -83,8 +84,11 @@ class IngredientOption:
 
 CatalogRevisionKey = tuple[int, str, int, int, str]
 
-_CATALOG_CACHE: dict[CatalogRevisionKey, dict[str, list[IngredientOption]]] = {}
-_CATALOG_CACHE_MAX_ENTRIES = 8
+# The catalog is derived from the same full recipe inventory as search.  A
+# running service needs the newest revision only; retaining past imports grows
+# memory without helping any request.
+_CATALOG_CACHE: tuple[CatalogRevisionKey, dict[str, list[IngredientOption]]] | None = None
+_CATALOG_CACHE_LOCK = RLock()
 
 
 def list_ingredient_lists(session: Session) -> list[IngredientList]:
@@ -142,53 +146,52 @@ def ingredient_list_items(session: Session, list_id: int | None) -> dict[str, se
 
 def ingredient_catalog(session: Session) -> dict[str, list[IngredientOption]]:
     revision_key = _catalog_revision_key(session)
-    cached_catalog = _CATALOG_CACHE.get(revision_key)
-    if cached_catalog is not None:
-        return cached_catalog
+    with _CATALOG_CACHE_LOCK:
+        global _CATALOG_CACHE
+        if _CATALOG_CACHE is not None and _CATALOG_CACHE[0] == revision_key:
+            return _CATALOG_CACHE[1]
 
-    alcohol_counts: Counter[str] = Counter()
-    ingredient_counts: Counter[str] = Counter()
-    rows = session.execute(
-        text(
-            """
-            SELECT base_spirits_json, ingredients_json
-            FROM gold_recipes
-            WHERE status = 'active'
-            """
-        )
-    ).mappings().all()
-    for row in rows:
-        recipe_alcohol: set[str] = set(_json_list(row.get("base_spirits_json")))
-        recipe_ingredients: set[str] = set()
-        for ingredient in _json_value(row.get("ingredients_json"), []):
-            if not isinstance(ingredient, dict):
-                continue
-            category = ingredient.get("category")
-            label = ingredient.get("alcohol_family") or ingredient.get("label") or ingredient.get("normalized_name")
-            if not label:
-                continue
-            item_name = str(label).strip().lower()
-            if category == "alcohol":
-                specific_labels = specific_alcohol_labels(ingredient)
-                if specific_labels:
-                    recipe_alcohol.update(specific_labels)
-                else:
-                    recipe_alcohol.add(item_name)
-            elif category == "ingredient":
-                recipe_ingredients.add(item_name)
-        alcohol_counts.update(recipe_alcohol)
-        ingredient_counts.update(recipe_ingredients)
-    for name, _label, _patterns in SEEDED_ALCOHOL_OPTIONS:
-        alcohol_counts.setdefault(name, 0)
+        alcohol_counts: Counter[str] = Counter()
+        ingredient_counts: Counter[str] = Counter()
+        rows = session.execute(
+            text(
+                """
+                SELECT base_spirits_json, ingredients_json
+                FROM gold_recipes
+                WHERE status = 'active'
+                """
+            )
+        ).mappings().all()
+        for row in rows:
+            recipe_alcohol: set[str] = set(_json_list(row.get("base_spirits_json")))
+            recipe_ingredients: set[str] = set()
+            for ingredient in _json_value(row.get("ingredients_json"), []):
+                if not isinstance(ingredient, dict):
+                    continue
+                category = ingredient.get("category")
+                label = ingredient.get("alcohol_family") or ingredient.get("label") or ingredient.get("normalized_name")
+                if not label:
+                    continue
+                item_name = str(label).strip().lower()
+                if category == "alcohol":
+                    specific_labels = specific_alcohol_labels(ingredient)
+                    if specific_labels:
+                        recipe_alcohol.update(specific_labels)
+                    else:
+                        recipe_alcohol.add(item_name)
+                elif category == "ingredient":
+                    recipe_ingredients.add(item_name)
+            alcohol_counts.update(recipe_alcohol)
+            ingredient_counts.update(recipe_ingredients)
+        for name, _label, _patterns in SEEDED_ALCOHOL_OPTIONS:
+            alcohol_counts.setdefault(name, 0)
 
-    catalog = {
-        "alcohol": _options_from_counts(alcohol_counts, "alcohol"),
-        "ingredient": _options_from_counts(ingredient_counts, "ingredient"),
-    }
-    _CATALOG_CACHE[revision_key] = catalog
-    while len(_CATALOG_CACHE) > _CATALOG_CACHE_MAX_ENTRIES:
-        _CATALOG_CACHE.pop(next(iter(_CATALOG_CACHE)))
-    return catalog
+        catalog = {
+            "alcohol": _options_from_counts(alcohol_counts, "alcohol"),
+            "ingredient": _options_from_counts(ingredient_counts, "ingredient"),
+        }
+        _CATALOG_CACHE = (revision_key, catalog)
+        return catalog
 
 
 def selected_ingredient_list(session: Session, list_id: int | None) -> IngredientList | None:

@@ -11,7 +11,9 @@ Environment=APP_ENV=production
 Environment=APP_HOST=0.0.0.0
 Environment=APP_PORT=8000
 Environment=DATABASE_URL=sqlite:////home/ubuntu/projects/coctail-recipy-finder/data/cocktail_index.db
-ExecStart=/home/ubuntu/projects/coctail-recipy-finder/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+# Keep a burst of public search requests from exhausting the SQLite connection
+# pool and forcing the host into swap.  Excess requests fail fast and can retry.
+ExecStart=/home/ubuntu/projects/coctail-recipy-finder/.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --limit-concurrency 12 --timeout-keep-alive 5
 Restart=on-failure
 RestartSec=5
 

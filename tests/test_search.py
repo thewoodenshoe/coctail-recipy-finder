@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import time
+
 from sqlalchemy import select
 
-from app.main import _display_title, _format_count
+from app import ingredient_lists, main
+from app.main import _decorated_active_recipe_rows, _display_title, _format_count
 from app.gold import search_gold_recipes
 from app.models import RawPost
 from app.services import import_caption_to_gold, import_instagram_jsonl_to_gold
@@ -39,6 +43,93 @@ def test_gold_search_excludes_non_recipe_posts_without_ingredients(db_session):
 def test_result_display_helpers_hide_bad_title_and_zero_count():
     assert _display_title({"drink_title": "Ingredients:", "creator_handle": "join_jules"}, ["2 oz gin"]) == "2 oz gin cocktail"
     assert _format_count(0) == ""
+
+
+def test_runtime_caches_keep_only_the_current_recipe_revision(db_session, monkeypatch):
+    monkeypatch.setattr(main, "_ACTIVE_RECIPE_CACHE", None)
+    monkeypatch.setattr(ingredient_lists, "_CATALOG_CACHE", None)
+    import_caption_to_gold(
+        db_session,
+        "notjustabartender",
+        "https://www.instagram.com/p/cache-one/",
+        "Gin Sour\n2 oz gin\n1 oz lemon juice\nShake hard.",
+    )
+    db_session.commit()
+
+    first_rows = _decorated_active_recipe_rows(db_session)
+    first_catalog = ingredient_lists.ingredient_catalog(db_session)
+    first_recipe_key = main._ACTIVE_RECIPE_CACHE[0]
+    first_catalog_key = ingredient_lists._CATALOG_CACHE[0]
+
+    import_caption_to_gold(
+        db_session,
+        "notjustabartender",
+        "https://www.instagram.com/p/cache-two/",
+        "Rum Sour\n2 oz rum\n1 oz lime juice\nShake hard.",
+    )
+    db_session.commit()
+
+    second_rows = _decorated_active_recipe_rows(db_session)
+    second_catalog = ingredient_lists.ingredient_catalog(db_session)
+
+    assert len(second_rows) == len(first_rows) + 1
+    assert len(second_catalog["alcohol"]) >= len(first_catalog["alcohol"])
+    assert main._ACTIVE_RECIPE_CACHE is not None
+    assert ingredient_lists._CATALOG_CACHE is not None
+    assert main._ACTIVE_RECIPE_CACHE[0] != first_recipe_key
+    assert ingredient_lists._CATALOG_CACHE[0] != first_catalog_key
+
+
+def test_recipe_cache_coalesces_concurrent_first_fill(monkeypatch):
+    monkeypatch.setattr(main, "_ACTIVE_RECIPE_CACHE", None)
+    build_count = 0
+
+    def slow_rows(_db):
+        nonlocal build_count
+        build_count += 1
+        time.sleep(0.03)
+        return [{"id": 1}]
+
+    monkeypatch.setattr(main, "_active_recipe_revision_key", lambda _db: (1, "test", 1, 1, "now"))
+    monkeypatch.setattr(main, "_active_recipe_rows", slow_rows)
+    monkeypatch.setattr(main, "_decorate_result", lambda row: row)
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(lambda _index: _decorated_active_recipe_rows(object()), range(8)))
+
+    assert build_count == 1
+    assert all(result is results[0] for result in results)
+
+
+def test_catalog_cache_coalesces_concurrent_first_fill(monkeypatch):
+    monkeypatch.setattr(ingredient_lists, "_CATALOG_CACHE", None)
+    query_count = 0
+
+    class EmptyRows:
+        def mappings(self):
+            return self
+
+        def all(self):
+            return []
+
+    class SlowSession:
+        def execute(self, _statement):
+            nonlocal query_count
+            query_count += 1
+            time.sleep(0.03)
+            return EmptyRows()
+
+    monkeypatch.setattr(
+        ingredient_lists,
+        "_catalog_revision_key",
+        lambda _db: (1, "test", 1, 1, "now"),
+    )
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        results = list(executor.map(lambda _index: ingredient_lists.ingredient_catalog(SlowSession()), range(8)))
+
+    assert query_count == 1
+    assert all(result is results[0] for result in results)
 
 
 def test_bulk_jsonl_import_writes_searchable_gold(db_session, tmp_path):

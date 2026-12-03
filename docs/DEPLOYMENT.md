@@ -154,6 +154,34 @@ After a completed change set is verified locally:
 
 This keeps the server copy current without treating incomplete local edits as deployable states.
 
+## Resource Guard Rollout
+
+The web service limits concurrent requests to 12 and keeps only the current
+search/catalog cache revision. This prevents a public request burst from
+holding the SQLite connection pool and pushing the host into swap.
+
+After the tested commit is pulled on Ubuntu, install the tracked unit and
+restart only this service:
+
+```bash
+cd /home/ubuntu/projects/coctail-recipy-finder
+git pull --ff-only
+sudo install -o root -g root -m 0644 deploy/cocktail-index.service /etc/systemd/system/cocktail-index.service
+sudo systemctl daemon-reload
+sudo systemctl restart cocktail-index.service
+curl -fsS http://127.0.0.1:8000/healthz
+systemctl --no-pager --full status cocktail-index.service
+```
+
+Do not restart the CHS Finds processes or the host for this change. If the
+health check fails, restore the last known-good tracked service unit, reload
+systemd, restart only `cocktail-index.service`, and inspect its journal:
+
+```bash
+sudo systemctl status cocktail-index.service
+sudo journalctl -u cocktail-index.service -n 100 --no-pager
+```
+
 ## Local Vs Ubuntu Work
 
 Use local development for coding and unit tests.
