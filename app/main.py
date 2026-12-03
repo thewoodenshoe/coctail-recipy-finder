@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import random
+from threading import RLock
 from datetime import date
 from pathlib import Path
 from urllib.parse import urlencode
@@ -429,19 +430,23 @@ def _decorate_result(row: dict) -> dict:
 
 ActiveRecipeRevisionKey = tuple[int, str, int, int, str]
 
-_ACTIVE_RECIPE_CACHE: dict[ActiveRecipeRevisionKey, tuple[dict, ...]] = {}
-_ACTIVE_RECIPE_CACHE_MAX_ENTRIES = 8
+# A complete decorated recipe collection can be large.  Keeping historical
+# revisions multiplied the memory footprint after every import, and concurrent
+# first requests could build the same collection many times.  Only the current
+# database revision is useful to the running process.
+_ACTIVE_RECIPE_CACHE: tuple[ActiveRecipeRevisionKey, tuple[dict, ...]] | None = None
+_ACTIVE_RECIPE_CACHE_LOCK = RLock()
 
 
 def _decorated_active_recipe_rows(db: Session) -> tuple[dict, ...]:
     revision_key = _active_recipe_revision_key(db)
-    cached_rows = _ACTIVE_RECIPE_CACHE.get(revision_key)
-    if cached_rows is None:
+    with _ACTIVE_RECIPE_CACHE_LOCK:
+        global _ACTIVE_RECIPE_CACHE
+        if _ACTIVE_RECIPE_CACHE is not None and _ACTIVE_RECIPE_CACHE[0] == revision_key:
+            return _ACTIVE_RECIPE_CACHE[1]
         cached_rows = tuple(_decorate_result(row) for row in _active_recipe_rows(db))
-        _ACTIVE_RECIPE_CACHE[revision_key] = cached_rows
-        while len(_ACTIVE_RECIPE_CACHE) > _ACTIVE_RECIPE_CACHE_MAX_ENTRIES:
-            _ACTIVE_RECIPE_CACHE.pop(next(iter(_ACTIVE_RECIPE_CACHE)))
-    return cached_rows
+        _ACTIVE_RECIPE_CACHE = (revision_key, cached_rows)
+        return cached_rows
 
 
 def _copy_decorated_result(row: dict) -> dict:
